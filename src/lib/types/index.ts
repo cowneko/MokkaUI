@@ -696,6 +696,13 @@ export interface AppConfig {
   comfyui_idle_unload: boolean;
   /** Minutes without generations before that unload. */
   comfyui_idle_unload_minutes: number;
+  /**
+   * CUDA UUID (`GPU-…`) of the card the managed ComfyUI may use — set it to
+   * keep image generation off the GPU running everything else. Blank or
+   * absent = let CUDA decide. Keyed on UUID, not device index, because the
+   * index of a card changes when one is added or the BIOS re-enumerates.
+   */
+  comfyui_gpu_uuid?: string | null;
   theme: string;
   theme_palette: string;
   font_scale: number;
@@ -952,6 +959,8 @@ export interface GpuWorkerInfo {
 export interface GpuStats {
   index: number;
   name: string;
+  /** Stable CUDA UUID (`GPU-…`) from nvidia-smi; blank if the driver hides it. */
+  uuid: string;
   vram_used_mb: number;
   vram_total_mb: number;
   gpu_util: number;

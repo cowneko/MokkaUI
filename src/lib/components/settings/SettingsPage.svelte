@@ -1358,6 +1358,9 @@
     activeCategory = key;
     try { localStorage.setItem(ACTIVE_CATEGORY_KEY, key); } catch {}
     settingsScrollEl?.scrollTo({ top: 0 });
+    // The GPU section lists cards to pin generation to; probe on entry so the
+    // list is fresh without polling nvidia-smi from every screen.
+    if (key === "gpu") void loadGpuPinList();
   }
 
   const sections = [
@@ -1736,6 +1739,10 @@
     void loadInterrogatorModels();
     void initSettings().then(() => {
       void refreshAttentionStatus();
+      // The GPU picker is filled by selectCategory("gpu") on click, but nothing
+      // fires that when Settings reopens on the GPU section, which left the
+      // card list empty and a healthy pin reading as "card not found".
+      void loadGpuPinList();
     });
     // Drives the "key set" readout, and the NovelAI models in the dropdown.
     // The account record follows only when a key exists, so opening Settings
@@ -2236,6 +2243,60 @@
       restarting = false;
     }
   }
+
+  // ── Generation GPU pin ─────────────────────────────────────────────────────
+  // Which card the engine may touch is stored as a CUDA UUID, never an index:
+  // a device index changes when a card is added or the BIOS re-enumerates, the
+  // UUID does not. The list comes from the same nvidia-smi probe the status
+  // panel below reads, so picker and panel can never disagree about a card.
+  interface GpuPinEntry { index: number; name: string; uuid: string; vram_total_mb: number }
+  let gpuPinList = $state<GpuPinEntry[]>([]);
+  let gpuPinLoading = $state(false);
+  // "The stored card is missing" is only a fact after a probe actually ran.
+  // Without this flag an unopened list looks identical to an absent card, and
+  // the picker accuses a perfectly healthy pin of naming a card that is gone.
+  let gpuPinScanned = $state(false);
+  let gpuPinShowUuids = $state(false);
+  let gpuPinUuidDraft = $state("");
+
+  async function loadGpuPinList() {
+    gpuPinLoading = true;
+    try {
+      // The api layer unwraps the command envelope: this resolves to GpuStats[].
+      const list = await getGpuStats();
+      gpuPinList = Array.isArray(list) ? list : [];
+    } catch {
+      // No nvidia-smi (driverless box, unsupported vendor): keep the pin
+      // writable as a pasted UUID rather than hiding the setting.
+      gpuPinList = [];
+    } finally {
+      gpuPinLoading = false;
+      gpuPinScanned = true;
+    }
+    if (config) gpuPinUuidDraft = String(config.comfyui_gpu_uuid ?? "");
+  }
+
+  function gpuPinLabel(g: GpuPinEntry) {
+    const total = g.vram_total_mb ? ` · ${(g.vram_total_mb / 1024).toFixed(1)} GB` : "";
+    return `#${g.index} · ${g.name}${total}`;
+  }
+
+  /** "" = let CUDA decide; a UUID = that card and nothing else. */
+  async function setGpuPin(uuid: string) {
+    if (!config) return;
+    config.comfyui_gpu_uuid = uuid || null;
+    gpuPinUuidDraft = uuid;
+    await autoSave();
+  }
+
+  // The pin only reaches the engine through its environment at launch, so a
+  // running engine keeps the previous card until it is restarted. Separately,
+  // a stored UUID can name a card this machine no longer has (moved drive,
+  // card swapped): the picker shows that state instead of silently resetting.
+  const gpuPinKnown = $derived(
+    !config?.comfyui_gpu_uuid ||
+      gpuPinList.some((g) => g.uuid === config!.comfyui_gpu_uuid),
+  );
 </script>
 
 <div class="h-full flex flex-col overflow-hidden">
@@ -3579,7 +3640,87 @@
                 {/if}
               </div>
             {/if}
-            <GpuStatusPanel />
+            <!-- Generation GPU pin: one card paints, the rest of the machine keeps
+                 its GPU. Stored as a CUDA UUID; applied to the engine's environment
+                 at launch, so a restart is what actually moves the workload. -->
+            <div class="rounded-lg border border-neutral-800 bg-neutral-900/50 p-3 space-y-3 mb-4">
+              <div>
+                <div class="text-sm text-neutral-300">{locale.t('settings.gpu.pin_title')}</div>
+                <div class="text-[10px] text-neutral-600 leading-snug">{locale.t('settings.gpu.pin_sub')}</div>
+              </div>
+
+              <div class="flex items-center gap-2">
+                <select
+                  class="flex-1 min-w-0 bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-1.5 text-sm text-neutral-200 focus:outline-none focus:border-emerald-500/50 disabled:opacity-50"
+                  value={config?.comfyui_gpu_uuid ?? ""}
+                  disabled={!config || gpuPinLoading}
+                  onchange={(e) => setGpuPin((e.target as HTMLSelectElement).value)}
+                >
+                  <option value="">{locale.t('settings.gpu.pin_auto')}</option>
+                  {#each gpuPinList as g (g.uuid || `idx-${g.index}`)}
+                    <!-- A card that reports no UUID cannot be pinned reliably; list
+                         it, but inert, rather than offering a pin that would not
+                         survive a renumbering. -->
+                    <option value={g.uuid} disabled={!g.uuid}>
+                      {gpuPinLabel(g)}{#if !g.uuid} · {locale.t('settings.gpu.pin_no_uuid')}{/if}
+                    </option>
+                  {/each}
+                  {#if config?.comfyui_gpu_uuid && (!gpuPinScanned || !gpuPinKnown)}
+                    <!-- Unscanned: show the raw UUID (not a claim about the
+                         hardware). Scanned and absent: say so in words. -->
+                    <option value={config.comfyui_gpu_uuid}>
+                      {gpuPinScanned ? locale.t('settings.gpu.pin_missing') : config.comfyui_gpu_uuid}
+                    </option>
+                  {/if}
+                </select>
+                <button
+                  type="button"
+                  class="px-2 py-1.5 rounded-lg border border-neutral-700/80 text-[11px] text-neutral-400 hover:text-neutral-200 hover:border-neutral-600 transition-colors disabled:opacity-40"
+                  onclick={loadGpuPinList}
+                  disabled={gpuPinLoading}
+                  title={locale.t('settings.gpu.pin_rescan')}
+                >{gpuPinLoading ? "…" : "↻"}</button>
+              </div>
+
+              {#if gpuPinScanned && gpuPinList.length === 0 && !gpuPinLoading}
+                <div class="text-[10px] text-neutral-600 leading-snug">{locale.t('settings.gpu.pin_none_found')}</div>
+              {/if}
+
+              <!-- Escape hatch: paste a UUID straight from nvidia-smi when the
+                   probe returns nothing (no nvidia-smi, unusual vendor). -->
+              <button
+                type="button"
+                class="text-[10px] text-neutral-500 hover:text-neutral-300 transition-colors"
+                onclick={() => (gpuPinShowUuids = !gpuPinShowUuids)}
+              >{locale.t('settings.gpu.pin_paste')}</button>
+              {#if gpuPinShowUuids}
+                <div class="flex items-center gap-2">
+                  <input
+                    type="text"
+                    class="flex-1 min-w-0 bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-[11px] font-mono text-neutral-200 focus:outline-none focus:border-neutral-500"
+                    placeholder="GPU-00000000-0000-0000-0000-000000000000"
+                    bind:value={gpuPinUuidDraft}
+                  />
+                  <button
+                    type="button"
+                    class="px-2 py-1 rounded text-[10px] border border-neutral-700 text-neutral-300 hover:bg-neutral-800 transition-colors"
+                    onclick={() => setGpuPin(gpuPinUuidDraft.trim())}
+                  >{locale.t('settings.gpu.pin_apply')}</button>
+                </div>
+              {/if}
+
+              <div class="flex items-center gap-2 pt-2 border-t border-neutral-800/60">
+                <button
+                  type="button"
+                  class="px-2.5 py-1 rounded text-[11px] border border-amber-700/40 text-amber-400 hover:bg-amber-900/20 transition-colors disabled:opacity-40"
+                  onclick={restartServer}
+                  disabled={restarting}
+                >{restarting ? "…" : locale.t('settings.gpu.pin_restart')}</button>
+                <span class="text-[10px] text-neutral-600 leading-snug">{locale.t('settings.gpu.pin_restart_hint')}</span>
+              </div>
+            </div>
+
+            <GpuStatusPanel pinnedUuid={config?.comfyui_gpu_uuid ?? ""} />
           </div>
         </section>
         {/if}

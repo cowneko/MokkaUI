@@ -3,6 +3,11 @@
   import { locale } from "../../stores/locale.svelte.js";
   import type { GpuStats } from "../../types/index.js";
 
+  // CUDA UUID of the card the engine is pinned to ("" = unpinned / auto).
+  // Matched on UUID rather than index because indices renumber; a card with no
+  // UUID simply never matches, which is the honest answer.
+  let { pinnedUuid = "" }: { pinnedUuid?: string } = $props();
+
   let gpus = $state<GpuStats[]>([]);
   let error = $state<string | null>(null);
   let loading = $state(true);
@@ -77,12 +82,19 @@
   <div class="text-sm text-neutral-500 py-2">{locale.t("settings.gpu.none")}</div>
 {:else}
   <div class="space-y-3">
-    {#each gpus as gpu (gpu.index)}
+    {#each gpus as gpu (gpu.uuid || gpu.index)}
       <div class="bg-neutral-800/60 border border-neutral-700/50 rounded-lg p-4 space-y-3">
         <div class="flex items-center justify-between">
-          <div class="flex items-center gap-2">
+          <div class="flex items-center gap-2 min-w-0">
             <span class="text-sm font-medium text-neutral-100">{locale.t("settings.gpu.label", { index: String(gpu.index) })}</span>
-            <span class="text-xs text-neutral-400 truncate max-w-[200px]">{gpu.name}</span>
+            <span class="text-xs text-neutral-400 truncate max-w-[200px]" title={gpu.uuid || undefined}>{gpu.name}</span>
+            {#if pinnedUuid && gpu.uuid && gpu.uuid === pinnedUuid}
+              <!-- This is the card generation is confined to. Named here so the
+                   status readout and the pin setting cannot drift apart. -->
+              <span class="shrink-0 px-1.5 py-0.5 rounded text-[9px] font-medium bg-emerald-900/40 text-emerald-400 border border-emerald-700/40">
+                {locale.t("settings.gpu.pin_badge")}
+              </span>
+            {/if}
           </div>
           <div class="flex items-center gap-2">
             {#if gpu.worker}

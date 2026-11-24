@@ -10048,6 +10048,10 @@ pub struct GpuStats {
     pub index: u32,
     /// GPU name (e.g. "NVIDIA RTX 3090 Ti")
     pub name: String,
+    /// Stable CUDA UUID (`GPU-…`), as reported by `nvidia-smi --query-gpu=uuid`.
+    /// Indices move when a card is added or the BIOS re-enumerates; this does not.
+    /// `config.comfyui_gpu_uuid` is keyed on it for the same reason.
+    pub uuid: String,
     /// VRAM used in MiB
     pub vram_used_mb: u64,
     /// VRAM total in MiB
@@ -10076,7 +10080,7 @@ pub struct GpuWorkerInfo {
 async fn query_nvidia_smi_stats() -> Result<Vec<GpuStats>, AppError> {
     let mut cmd = tokio_command_no_window("nvidia-smi");
     cmd.args([
-        "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw",
+        "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,uuid",
         "--format=csv,noheader,nounits",
     ]);
     let output = cmd
@@ -10104,10 +10108,15 @@ async fn query_nvidia_smi_stats() -> Result<Vec<GpuStats>, AppError> {
         let gpu_util = parts[4].parse::<u32>().unwrap_or(0);
         let temperature = parts[5].parse::<u32>().unwrap_or(0);
         let power_draw = parts[6].parse::<f64>().unwrap_or(0.0) as u32;
+        // `uuid` is the 8th column. Absent (older `nvidia-smi`, or an empty
+        // field) leaves it blank: the UI then lists the card without a
+        // selectable pin rather than pretending it has an identity.
+        let uuid = parts.get(7).unwrap_or(&"").trim().to_string();
 
         gpus.push(GpuStats {
             index,
             name,
+            uuid,
             vram_used_mb: vram_used,
             vram_total_mb: vram_total,
             gpu_util,
