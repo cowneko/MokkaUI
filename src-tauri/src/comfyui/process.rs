@@ -1419,6 +1419,32 @@ pub async fn start_comfyui_process(state: &AppState) -> Result<StartResult, AppE
     cmd.env("PYTHONUTF8", "1");
     cmd.env("PYTHONIOENCODING", "utf-8");
 
+    // Pin the managed ComfyUI to one physical GPU by CUDA UUID when configured
+    // (comfyui_gpu_uuid). A UUID is used rather than an index because indices
+    // are assigned in PCI enumeration order and silently change when a GPU is
+    // added, removed or re-slotted — which would move image generation onto the
+    // inference GPU. A stale UUID cannot do that: CUDA init fails loudly.
+    // An explicit CUDA_VISIBLE_DEVICES in the environment still wins, matching
+    // the "user value wins" rule used for the kernel caches just below.
+    if let Some(uuid) = config
+        .comfyui_gpu_uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match std::env::var_os("CUDA_VISIBLE_DEVICES") {
+            Some(existing) => log::info!(
+                "comfyui_gpu_uuid={} ignored: CUDA_VISIBLE_DEVICES already set to {:?} in environment",
+                uuid,
+                existing
+            ),
+            None => {
+                cmd.env("CUDA_VISIBLE_DEVICES", uuid);
+                log::info!("Pinning managed ComfyUI to GPU {}", uuid);
+            }
+        }
+    }
+
     // Persist GPU kernel / compile caches across app restarts.
     //
     // On newer GPUs the first generation after each launch can spend many minutes

@@ -190,6 +190,14 @@ pub struct AppConfig {
     /// Multi-GPU worker configs. When empty, single-worker mode (backward compat).
     #[serde(default)]
     pub gpu_workers: Vec<GpuWorkerConfig>,
+    /// CUDA UUID (`GPU-…`) to pin the managed ComfyUI process to one physical
+    /// card. `CUDA_VISIBLE_DEVICES` accepts a UUID, which is re-checked at every
+    /// startup, so a re-enumeration of GPUs (or a card swap) can never silently
+    /// move image generation onto another GPU: an unknown UUID aborts ComfyUI at
+    /// CUDA init instead. Ignored when `CUDA_VISIBLE_DEVICES` is already set in
+    /// the environment, and when multi-worker mode drives its own per-index pin.
+    #[serde(default)]
+    pub comfyui_gpu_uuid: Option<String>,
     /// Optional HTTP(S) proxy for git clone and pip when installing ControlNet custom nodes.
     /// Example: `http://127.0.0.1:7890`. Also applied via HTTP_PROXY / HTTPS_PROXY env vars.
     pub network_proxy: Option<String>,
@@ -386,6 +394,7 @@ impl Default for AppConfig {
             auto_start: true,
             comfyui_idle_unload: false,
             comfyui_idle_unload_minutes: crate::comfyui::idle_unload::DEFAULT_IDLE_UNLOAD_MINUTES,
+            comfyui_gpu_uuid: None,
             theme: "dark".to_string(),
             theme_palette: "mooshie".to_string(),
             font_scale: 1.0,
