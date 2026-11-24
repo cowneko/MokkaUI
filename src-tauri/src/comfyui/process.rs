@@ -1424,25 +1424,30 @@ pub async fn start_comfyui_process(state: &AppState) -> Result<StartResult, AppE
     // are assigned in PCI enumeration order and silently change when a GPU is
     // added, removed or re-slotted — which would move image generation onto the
     // inference GPU. A stale UUID cannot do that: CUDA init fails loudly.
-    // An explicit CUDA_VISIBLE_DEVICES in the environment still wins, matching
-    // the "user value wins" rule used for the kernel caches just below.
+    //
+    // This pin overrides an inherited CUDA_VISIBLE_DEVICES. A launcher entry
+    // carrying the variable used to win silently, which made the Settings card
+    // a no-op the moment MokkaUI was started from the launcher rather than from
+    // a shell. The setting is now what the UI claims: durable until changed
+    // there, and independent of how the app was launched.
     if let Some(uuid) = config
         .comfyui_gpu_uuid
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        match std::env::var_os("CUDA_VISIBLE_DEVICES") {
-            Some(existing) => log::info!(
-                "comfyui_gpu_uuid={} ignored: CUDA_VISIBLE_DEVICES already set to {:?} in environment",
-                uuid,
-                existing
-            ),
-            None => {
-                cmd.env("CUDA_VISIBLE_DEVICES", uuid);
-                log::info!("Pinning managed ComfyUI to GPU {}", uuid);
+        if let Some(inherited) = std::env::var_os("CUDA_VISIBLE_DEVICES") {
+            if inherited != uuid {
+                log::warn!(
+                    "comfyui_gpu_uuid={} overriding inherited CUDA_VISIBLE_DEVICES={:?} \
+                     (the Settings card wins; clear it to manage the pin from the environment)",
+                    uuid,
+                    inherited
+                );
             }
         }
+        cmd.env("CUDA_VISIBLE_DEVICES", uuid);
+        log::info!("Pinning managed ComfyUI to GPU {}", uuid);
     }
 
     // Persist GPU kernel / compile caches across app restarts.
