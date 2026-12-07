@@ -23,6 +23,9 @@
   import type { GenerationParams } from "../../types/index.js";
   import { hasOutpaintPadding } from "../../utils/outpaintCanvas.js";
   import { runRegionalInpaintChain } from "../../utils/regionalInpaintChain.js";
+  import { runCompositionCast, CompositionCastError } from "../../utils/compositionCastChain.js";
+  import { castRunProblems, castMaskUnionPercent } from "../../utils/compositionCast.js";
+  import { savedCharacters } from "../../stores/savedCharacters.svelte.js";
   import {
     suppressRegionalChainGallerySave,
     clearAllRegionalChainGallerySuppress,
@@ -400,10 +403,13 @@
       }
 
       const regionalPromptingSupported = generation.supportsRegionalPrompting;
+      const useCompositionCast =
+        regionalPromptingSupported &&
+        generation.effectiveRegionalStrategy === "composition_cast";
       const useRegionalInpaintChain =
         regionalPromptingSupported &&
         generation.effectiveRegionalStrategy === "inpaint_chain";
-      const validRegions = useRegionalInpaintChain
+      const validRegions = useCompositionCast || useRegionalInpaintChain
         ? generation.getValidRegionalSelectionsForInpaint()
         : generation.regionalPrompts.filter(
             (r) => r.text.trim() && r.width > 0 && r.height > 0,
@@ -438,7 +444,92 @@
       );
       generation.saveCurrentPromptToHistory();
 
-      if (useRegionalInpaintChain && configuredRegions > 0) {
+      if (useCompositionCast && configuredRegions > 0) {
+        const trio = generation.compositionCastFinishTrio;
+        const problems = castRunProblems({
+          referenceImage: generation.compositionCast.referenceImage,
+          regions: validRegions,
+          trio,
+        });
+        if (problems.length > 0) {
+          gallery.showToast(locale.t(problems[0]), "warning");
+          console.warn("[composition-cast] Generate skipped:", problems);
+          return;
+        }
+        const unionPercent = castMaskUnionPercent(validRegions);
+        console.log(
+          "[composition-cast]",
+          validRegions.length,
+          "figure(s), mask union",
+          unionPercent.toFixed(1) + "%",
+          "finish:",
+          trio?.diffusion_model,
+        );
+        if (unionPercent > 85) {
+          gallery.showToast(locale.t("generation.regional.cast_union_warning"), "warning");
+        }
+        const chainToken = ++regionalChainToken;
+        regionalChainCancelRequested = false;
+        gallery.showToast(locale.t("generation.regional.cast_started"), "info");
+        clearAllRegionalChainGallerySuppress();
+        try {
+          const castResult = await runCompositionCast({
+            settings: generation.compositionCast,
+            regions: validRegions,
+            // Labels for the progress line: the card's display name.
+            characterNames: validRegions.map(
+              (r) => savedCharacters.characters.find((c) => c.id === r.characterId)?.name ?? "",
+            ),
+            // The finish pass is told who to cast by the card's prompt clause, not
+            // its display name. Anima binds a character by adjacency in one clause,
+            // so "Maomao" alone carries no look tokens and the cast drifts back to
+            // whatever the base pass drew; the verified reference pass spells out
+            // "maomao (kusuriya no hitorigoto), dark green hair, freckles, hanfu".
+            characterClauses: validRegions.map((r) => {
+              const card = savedCharacters.characters.find((c) => c.id === r.characterId);
+              return card ? card.prompt.trim() || card.name.trim() : "";
+            }),
+            callbacks: {
+              submit: async (castParams, ctx) => {
+                const result = await requestGeneration(castParams);
+                if (!ctx.isFinalOutput) {
+                  suppressRegionalChainGallerySave(result.prompt_id);
+                }
+                trackGeneration(castParams, result);
+                progress.setRegionalChainStatus(
+                  locale.t("generation.regional.cast_step", {
+                    label: ctx.label,
+                    current: String(ctx.index),
+                    total: String(ctx.total),
+                  }),
+                );
+                return { promptId: result.prompt_id, seed: result.seed };
+              },
+              onWaitingForOutput: () => setRegionalChainStep("wait", 0, 0),
+              shouldCancel: () =>
+                regionalChainCancelRequested || chainToken !== regionalChainToken,
+            },
+          });
+          console.log(
+            "[composition-cast] finished:",
+            castResult.stages.length,
+            "job(s)",
+            castResult.cancelled ? "(cancelled)" : "",
+          );
+        } catch (castError) {
+          if (regionalChainCancelRequested || chainToken !== regionalChainToken) {
+            console.log("[composition-cast] cancelled");
+          } else {
+            if (castError instanceof CompositionCastError && castError.messageKey) {
+              gallery.showToast(locale.t(castError.messageKey), "warning");
+            } else {
+              throw castError;
+            }
+          }
+        } finally {
+          clearAllRegionalChainGallerySuppress();
+        }
+      } else if (useRegionalInpaintChain && configuredRegions > 0) {
         const chainToken = ++regionalChainToken;
         regionalChainCancelRequested = false;
         gallery.showToast(locale.t("generation.regional.inpaint_chain_started"), "info");

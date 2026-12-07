@@ -8,6 +8,7 @@ import {
   parseScheduledPrompt,
 } from "../utils/promptSchedule.js";
 import { parseSegmentDetailPrompt } from "../utils/promptSegmentDetail.js";
+import { DEFAULT_COMPOSITION_CAST_SETTINGS, resolveFinishTrio } from "../utils/compositionCast.js";
 import {
   joinPromptBoxes,
   mergeComfyTags,
@@ -112,6 +113,7 @@ import type {
   NovelAiParams,
   NovelAiVibe,
   NovelAiVibeEncoding,
+  CompositionCastSettings,
   RegionalPromptSelection,
   RegionalPromptStrategy,
   ResumeStage,
@@ -1005,6 +1007,15 @@ class GenerationStore {
   regionalPrompts = $state<RegionalPromptSelection[]>([]);
   /** SDXL/Illustrious: conditioning areas vs sequential inpaint. Anima always uses inpaint chain. */
   regionalPromptStrategy = $state<RegionalPromptStrategy>("conditioning");
+  /** Composition-cast pipeline knobs (see utils/compositionCast.ts for the numbers). */
+  compositionCast = $state<CompositionCastSettings>({ ...DEFAULT_COMPOSITION_CAST_SETTINGS });
+  /**
+   * Object URL of the composition reference the region editor draws masks over.
+   * Session-only: the file itself lives in the engine's input dir, and the
+   * engine has no endpoint to hand it back, so the preview is kept here while
+   * it is loaded and re-picked after a restart.
+   */
+  compositionReferencePreview = $state<string | null>(null);
 
   // --- Video mode (MiniMax H3) ---
   /** "fl2va" (first/last frame, also plain text-to-video) or "ref2va" (reference images). */
@@ -2133,9 +2144,47 @@ class GenerationStore {
     return this.mode === "txt2img" && (this.isAnima || this.supportsRegionalConditioning);
   }
 
+  /**
+   * The finish stage of a composition cast is a split-only Anima job, so the
+   * trio has to be installed for the strategy to be offered at all.
+   */
+  get compositionCastFinishTrio() {
+    return resolveFinishTrio(
+      {
+        diffusionModels: models.diffusionModels,
+        textEncoders: models.textEncoders,
+        vaes: models.vaes,
+      },
+      {
+        model: this.compositionCast.finishModel,
+        clip: this.compositionCast.finishClip,
+        clipType: this.compositionCast.finishClipType,
+        vae: this.compositionCast.finishVae,
+      },
+    );
+  }
+
+  /**
+   * Composition cast needs an SDXL-class base pass (that is the pass the depth
+   * ControlNet locks the composition on) plus an installed Anima finish trio.
+   */
+  get supportsCompositionCast(): boolean {
+    if (this.isNovelAi || this.isAnima) return false;
+    if (this.mode !== "txt2img") return false;
+    if (!this.supportsRegionalConditioning) return false;
+    // The depth ControlNet that locks the composition is an SDXL model, so the
+    // base pass has to be an SDXL-class checkpoint (Illustrious, NoobAI, Pony…).
+    if (findFamily(this.modelFamily)?.arch.id !== "sdxl") return false;
+    if (!this.compositionCast.referenceImage) return false;
+    return this.compositionCastFinishTrio !== null;
+  }
+
   get effectiveRegionalStrategy(): RegionalPromptStrategy {
     if (!this.supportsRegionalInpaintChain && !this.supportsRegionalConditioning) {
       return "conditioning";
+    }
+    if (this.regionalPromptStrategy === "composition_cast" && this.supportsCompositionCast) {
+      return "composition_cast";
     }
     if (this.isAnima) return "inpaint_chain";
     if (this.supportsRegionalConditioning && this.regionalPromptStrategy === "conditioning") {
@@ -2145,7 +2194,10 @@ class GenerationStore {
   }
 
   get canChooseRegionalStrategy(): boolean {
-    return this.supportsRegionalConditioning && this.supportsRegionalInpaintChain && !this.isAnima;
+    return (
+      (this.supportsRegionalConditioning && this.supportsRegionalInpaintChain && !this.isAnima) ||
+      this.supportsCompositionCast
+    );
   }
 
   /** txt2img regional prompting (GUI regions + <region> tags). */
@@ -3435,8 +3487,18 @@ class GenerationStore {
     if (saved.advancedMode !== undefined) this.advancedMode = saved.advancedMode;
     if (saved.resolutionLocked !== undefined) this.resolutionLocked = saved.resolutionLocked;
     if (Array.isArray(saved.autoSaveDirs)) this.autoSaveDirs = saved.autoSaveDirs;
-    if (saved.regionalPromptStrategy === "conditioning" || saved.regionalPromptStrategy === "inpaint_chain") {
+    if (
+      saved.regionalPromptStrategy === "conditioning" ||
+      saved.regionalPromptStrategy === "inpaint_chain" ||
+      saved.regionalPromptStrategy === "composition_cast"
+    ) {
       this.regionalPromptStrategy = saved.regionalPromptStrategy;
+    }
+    const cast = saved.compositionCast as Partial<CompositionCastSettings> | undefined;
+    if (cast && typeof cast === "object") {
+      // Merge onto the defaults so a settings file written before a knob existed
+      // still produces a complete object.
+      this.compositionCast = { ...DEFAULT_COMPOSITION_CAST_SETTINGS, ...cast };
     }
     if (Array.isArray(saved.regionalPrompts)) {
       this.regionalPrompts = saved.regionalPrompts
@@ -3619,6 +3681,7 @@ class GenerationStore {
         autoSaveDirs: this.autoSaveDirs,
         regionalPrompts: this.regionalPrompts,
         regionalPromptStrategy: this.regionalPromptStrategy,
+        compositionCast: this.compositionCast,
         videoVariant: this.videoVariant,
         videoDurationSeconds: this.videoDurationSeconds,
         videoMegapixels: this.videoMegapixels,
@@ -3819,6 +3882,7 @@ class GenerationStore {
       autoSaveDirs: this.autoSaveDirs,
       regionalPrompts: this.regionalPrompts,
       regionalPromptStrategy: this.regionalPromptStrategy,
+      compositionCast: this.compositionCast,
       modelFamilyOverrides: this.modelFamilyOverrides,
       videoVariant: this.videoVariant,
       videoDurationSeconds: this.videoDurationSeconds,

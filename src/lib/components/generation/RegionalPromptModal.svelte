@@ -2,7 +2,11 @@
   import { portal } from "../../utils/portal.js";
   import { generation } from "../../stores/generation.svelte.js";
   import { locale } from "../../stores/locale.svelte.js";
-  import type { RegionalPromptSelection, RegionalPromptShape } from "../../types/index.js";
+  import { savedCharacters } from "../../stores/savedCharacters.svelte.js";
+  import { uploadImageBytes } from "../../utils/api.js";
+  import { gallery } from "../../stores/gallery.svelte.js";
+  import { castMaskUnionPercent } from "../../utils/compositionCast.js";
+  import type { CompositionCastSettings, RegionalPromptSelection, RegionalPromptShape } from "../../types/index.js";
 
   interface Props {
     onclose: () => void;
@@ -30,10 +34,80 @@
   const HANDLE_HIT_RADIUS = 0.014;
   const HANDLE_VIS_RADIUS = 0.008;
 
+  /** Region id -> the card prompt last written into that region, so re-binding a
+   *  card updates the box but hand-edited text is never silently overwritten. */
+  const cardPromptApplied = new Map<string, string>();
+
+  /** Bind a character card to a cast region and pre-fill its tag block. */
+  function bindRegionCharacter(region: RegionalPromptSelection, characterId: string) {
+    const card = savedCharacters.characters.find((c) => c.id === characterId);
+    region.characterId = characterId || undefined;
+    if (!card) return;
+    const previous = cardPromptApplied.get(region.id);
+    if (!region.text.trim() || region.text.trim() === previous) {
+      region.text = card.prompt;
+    }
+    cardPromptApplied.set(region.id, card.prompt);
+  }
+
+  /** Pick the composition reference: upload it to the engine and keep a local preview. */
+  async function pickCastReference(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+      const safeName = `composition_ref_${file.name.replace(/[^A-Za-z0-9._-]+/g, "_")}`;
+      const uploaded = await uploadImageBytes(bytes, safeName);
+      generation.compositionCast.referenceImage = uploaded.name;
+      if (generation.compositionReferencePreview?.startsWith("blob:")) {
+        URL.revokeObjectURL(generation.compositionReferencePreview);
+      }
+      generation.compositionReferencePreview = URL.createObjectURL(file);
+    } catch (err) {
+      console.error("[composition-cast] reference upload failed:", err);
+      gallery.showToast(locale.t("generation.regional.cast_reference_failed"), "error");
+    } finally {
+      input.value = "";
+    }
+  }
+
+  /** The numeric knobs of the cast panel, in display order. */
+  const CAST_KNOBS: Array<{
+    key: keyof CompositionCastSettings;
+    label: string;
+    min: number;
+    max: number;
+    step: number;
+    digits: number;
+  }> = [
+    { key: "baseControlStrength", label: "generation.regional.cast_base_cn", min: 0, max: 2, step: 0.05, digits: 2 },
+    { key: "castControlStrength", label: "generation.regional.cast_cn", min: 0, max: 2, step: 0.05, digits: 2 },
+    { key: "castDenoise", label: "generation.regional.cast_denoise", min: 0.5, max: 1, step: 0.01, digits: 2 },
+    { key: "finishDenoise", label: "generation.regional.finish_denoise", min: 0.3, max: 0.8, step: 0.01, digits: 2 },
+    { key: "growMaskBy", label: "generation.regional.cast_grow", min: 0, max: 32, step: 1, digits: 0 },
+    { key: "seamFeatherPx", label: "generation.regional.cast_seam", min: 0, max: 24, step: 1, digits: 0 },
+  ];
+
+  function castValue(key: keyof CompositionCastSettings): number {
+    const value = generation.compositionCast[key];
+    return typeof value === "number" ? value : 0;
+  }
+
+  function castSetValue(key: keyof CompositionCastSettings, value: number): void {
+    if (!Number.isFinite(value)) return;
+    (generation.compositionCast as unknown as Record<string, number>)[key] = value;
+  }
+
   let activeTool = $state<CanvasTool>("select");
   let draftRegions = $state<RegionalPromptSelection[]>(generation.regionalPrompts.map(cloneRegion));
   let selectedRegionId = $state<string | null>(generation.regionalPrompts[0]?.id ?? null);
   let drawStart = $state<NormalizedPoint | null>(null);
+
+  /** Union of every region's mask as a share of the frame; printed on every run.
+   *  Near 100% means the masks swallowed the background and every pass would
+   *  repaint the whole image — the classic hand-drawn mask bug. */
+  const castUnionPercent = $derived(castMaskUnionPercent(draftRegions));
   let drawCurrent = $state<NormalizedPoint | null>(null);
   let drawingPointerId = $state<number | null>(null);
   let editGesture = $state<EditGesture | null>(null);
@@ -790,10 +864,71 @@
             >
               {locale.t("generation.regional.strategy_inpaint")}
             </button>
+            {#if generation.supportsCompositionCast}
+              <button
+                type="button"
+                onclick={() => { generation.regionalPromptStrategy = "composition_cast"; }}
+                class="rounded-lg border px-2 py-0.5 text-[11px] transition-colors {generation.regionalPromptStrategy === 'composition_cast' ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200' : 'border-neutral-600 bg-neutral-900 text-neutral-300 hover:border-neutral-500'}"
+              >
+                {locale.t("generation.regional.strategy_cast")}
+              </button>
+            {/if}
           </div>
         {:else if generation.isAnima}
           <p class="mt-1 text-[11px] text-cyan-300/90">{locale.t("generation.regional.anima_inpaint_note")}</p>
+                {/if}
+        {#if generation.effectiveRegionalStrategy === "composition_cast"}
+          <div class="mt-2 space-y-2 rounded-xl border border-emerald-700/50 bg-emerald-950/20 p-2.5">
+            <div class="flex flex-wrap items-center gap-2">
+              <label class="inline-flex items-center gap-1.5 text-[11px] text-neutral-300">
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  class="hidden"
+                  onchange={pickCastReference}
+                />
+                <span class="rounded-lg border border-neutral-600 bg-neutral-900 px-2 py-0.5 hover:border-neutral-500">
+                  {locale.t("generation.regional.cast_reference_pick")}
+                </span>
+              </label>
+              <span class="text-[11px] {generation.compositionCast.referenceImage ? 'text-emerald-300' : 'text-amber-400'}">
+                {generation.compositionCast.referenceImage
+                  ? generation.compositionCast.referenceImage
+                  : locale.t("generation.regional.cast_reference_missing")}
+              </span>
+              <span class="ml-auto text-[11px] {castUnionPercent > 85 ? 'text-amber-400' : 'text-neutral-400'}">
+                {locale.t("generation.regional.cast_union", { percent: castUnionPercent.toFixed(0) })}
+              </span>
+            </div>
+            <p class="text-[11px] text-neutral-400">{locale.t("generation.regional.cast_hint")}</p>
+            <div class="grid grid-cols-2 gap-x-3 gap-y-1.5 sm:grid-cols-3">
+              {#each CAST_KNOBS as knob (knob.key)}
+                <label class="flex items-center gap-1.5 text-[10px] text-neutral-400">
+                  <span class="w-14 shrink-0">{locale.t(knob.label)}</span>
+                  <input
+                    type="range"
+                    min={knob.min}
+                    max={knob.max}
+                    step={knob.step}
+                    value={castValue(knob.key)}
+                    oninput={(event) => castSetValue(knob.key, Number((event.currentTarget as HTMLInputElement).value))}
+                    class="h-1 flex-1 accent-emerald-500"
+                  />
+                  <span class="w-8 shrink-0 text-right text-neutral-300">{castValue(knob.key).toFixed(knob.digits)}</span>
+                </label>
+              {/each}
+              <label class="flex items-center gap-1.5 text-[10px] text-neutral-400">
+                <input
+                  type="checkbox"
+                  bind:checked={generation.compositionCast.keepStageImages}
+                  class="h-3.5 w-3.5 rounded border-neutral-600 bg-neutral-900 accent-emerald-500"
+                />
+                {locale.t("generation.regional.cast_keep_stages")}
+              </label>
+            </div>
+          </div>
         {/if}
+
         {#if generation.effectiveRegionalStrategy === "conditioning"}
           <p class="text-[11px] text-amber-400/80">{locale.t("generation.regional.shape_backend_note")}</p>
         {:else}
@@ -869,6 +1004,14 @@
             role="application"
             aria-label={locale.t("generation.regional.canvas_aria")}
           >
+            {#if generation.compositionReferencePreview}
+              <img
+                src={generation.compositionReferencePreview}
+                alt=""
+                draggable="false"
+                class="pointer-events-none absolute inset-0 h-full w-full rounded-lg object-fill opacity-70 select-none"
+              />
+            {/if}
             <svg class="absolute inset-0 h-full w-full select-none touch-none" viewBox="0 0 1 1" preserveAspectRatio="none">
               {#each draftRegions as region (region.id)}
                 {@const selected = region.id === selectedRegionId}
@@ -1053,6 +1196,24 @@
 
         {#if selectedRegion}
           <div class="shrink-0 space-y-2 rounded-lg border border-neutral-700 bg-neutral-900 p-3">
+            {#if generation.effectiveRegionalStrategy === "composition_cast"}
+              <label class="block text-xs text-neutral-400">
+                {locale.t("generation.regional.cast_bind_character")}
+                <select
+                  value={selectedRegion.characterId ?? ""}
+                  onchange={(event) => bindRegionCharacter(selectedRegion, (event.currentTarget as HTMLSelectElement).value)}
+                  class="mt-1 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-2 py-1.5 text-xs text-neutral-100 outline-none transition-colors focus:border-indigo-500"
+                >
+                  <option value="">{locale.t("generation.regional.cast_bind_none")}</option>
+                  {#each savedCharacters.characters.filter((c) => !c.parentId) as card (card.id)}
+                    <option value={card.id}>{card.name}</option>
+                    {#each savedCharacters.characters.filter((v) => v.parentId === card.id) as variant (variant.id)}
+                      <option value={variant.id}>{card.name} · {variant.name}</option>
+                    {/each}
+                  {/each}
+                </select>
+              </label>
+            {/if}
             <label class="block text-xs text-neutral-400">
               {locale.t("generation.regional.prompt_text")}
               <textarea

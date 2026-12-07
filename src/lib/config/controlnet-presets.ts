@@ -85,13 +85,18 @@ export const CONTROLNET_PRESETS: ControlNetPreset[] = [
     description: "Estimates depth — good for maintaining spatial layout",
     preprocessor: "DepthAnythingV2Preprocessor",
     models: {
+      // Xinsir depth is the SDXL/Illustrious pick: it holds a composition from a
+      // reference illustration far more rigidly than the original diffusers CN,
+      // which is what the composition-cast pipeline locks step 1 onto.
       sdxl: {
-        filename: "diffusers_xl_depth_full.safetensors",
-        url: "https://huggingface.co/diffusers/controlnet-depth-sdxl-1.0/resolve/main/diffusion_pytorch_model.fp16.safetensors",
+        filename: "xinsir-depth-sdxl.safetensors",
+        url: "https://huggingface.co/xinsir/controlnet-depth-sdxl-1.0/resolve/main/diffusion_pytorch_model.safetensors",
+        defaults: { strength: 0.8, startPercent: 0, endPercent: 0.8 },
       },
       illustrious: {
-        filename: "noob_sdxl_controlnet_depth.fp16.safetensors",
-        url: "https://huggingface.co/Eugeoter/noob-sdxl-controlnet-depth/resolve/main/diffusion_pytorch_model.fp16.safetensors",
+        filename: "xinsir-depth-sdxl.safetensors",
+        url: "https://huggingface.co/xinsir/controlnet-depth-sdxl-1.0/resolve/main/diffusion_pytorch_model.safetensors",
+        defaults: { strength: 0.8, startPercent: 0, endPercent: 0.8 },
       },
       sd15: {
         filename: "control_v11f1p_sd15_depth_fp16.safetensors",

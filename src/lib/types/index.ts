@@ -53,8 +53,18 @@ export interface PositiveRegion {
 
 export type RegionalPromptShape = "box" | "circle" | "lasso";
 
-/** How regional prompts are applied in txt2img. */
-export type RegionalPromptStrategy = "conditioning" | "inpaint_chain";
+/**
+ * How regional prompts are applied in txt2img.
+ *
+ * - `conditioning` — one graph, one KSampler, areas weighted with
+ *   `ConditioningSetArea` (route A: unreliable figure count, position bleed).
+ * - `inpaint_chain` — one txt2img pass, then one inpaint job per region.
+ * - `composition_cast` — the verified two-step cast: a composition locked from
+ *   a reference illustration with a depth ControlNet, one masked casting pass
+ *   per figure (depth re-applied inside each mask), then an img2img finish on a
+ *   second model family. Separate ComfyUI jobs, chained in the frontend.
+ */
+export type RegionalPromptStrategy = "conditioning" | "inpaint_chain" | "composition_cast";
 
 export interface RegionalPromptPoint {
   x: number;
@@ -71,6 +81,48 @@ export interface RegionalPromptSelection {
   width: number;
   height: number;
   points?: RegionalPromptPoint[];
+  /**
+   * SavedCharacter this region casts to (composition cast only). The region's
+   * `text` is pre-filled from the card and stays editable, so the binding is a
+   * convenience plus the source of the finish-stage cast names.
+   */
+  characterId?: string;
+}
+
+/**
+ * Settings for the composition-cast pipeline (see
+ * `src/lib/utils/compositionCast.ts` for what each number was verified on).
+ */
+export interface CompositionCastSettings {
+  /** Input-dir filename of the composition reference (depth ControlNet source). */
+  referenceImage: string | null;
+  /** ControlNet weight used to lock the composition in the base pass. */
+  baseControlStrength: number;
+  /** ControlNet end percentile for the base pass (0.8 = guide only early). */
+  baseControlEndPercent: number;
+  /** ControlNet weight re-applied inside each figure mask. */
+  castControlStrength: number;
+  /** ControlNet end percentile for the casting passes. */
+  castControlEndPercent: number;
+  /** Denoise of each casting pass (0.85 = the anatomy-slop cliff). */
+  castDenoise: number;
+  /** GrowMask dilation in pixels applied to each figure mask. */
+  growMaskBy: number;
+  /** Seam feather in image pixels when the parallel casting passes are merged. */
+  seamFeatherPx: number;
+  /** Denoise of the whole-frame finish pass (0.55 keeps geometry, restyles). */
+  finishDenoise: number;
+  finishSteps: number;
+  finishCfg: number;
+  finishSampler: string;
+  finishScheduler: string;
+  /** Finish-stage split weights; null = auto-pick installed Anima files. */
+  finishModel: string | null;
+  finishClip: string | null;
+  finishClipType: string;
+  finishVae: string | null;
+  /** Keep every intermediate step as its own gallery row (default: final only). */
+  keepStageImages: boolean;
 }
 
 /** An extra, user-named prompt box appended below the main positive/negative box. */

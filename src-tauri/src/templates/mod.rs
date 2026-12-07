@@ -1495,7 +1495,11 @@ fn finish_workflow(mut result: WorkflowResult, params: &GenerationParams, seed: 
                 "class_type": "MooshieSaveImage",
                 "inputs": {
                     "images": [pre_upscale_image.0, pre_upscale_image.1],
-                    "bit_depth": params.output_bit_depth,
+                    // The engine validates this widget against ['8bit','16bit'] and
+                    // rejects an empty string with "Prompt outputs failed validation".
+                    // serde's default only fires on a missing field, never on "", so
+                    // normalise here.
+                    "bit_depth": if params.output_bit_depth.is_empty() { "8bit".to_string() } else { params.output_bit_depth.clone() },
                     "output_format": output_format
                 }
             }),
@@ -1537,7 +1541,11 @@ fn finish_workflow(mut result: WorkflowResult, params: &GenerationParams, seed: 
             "class_type": "MooshieSaveImage",
             "inputs": {
                 "images": [final_image.0, final_image.1],
-                "bit_depth": params.output_bit_depth,
+                // The engine validates this widget against ['8bit','16bit'] and
+                // rejects an empty string with "Prompt outputs failed validation".
+                // serde's default only fires on a missing field, never on "", so
+                // normalise here.
+                "bit_depth": if params.output_bit_depth.is_empty() { "8bit".to_string() } else { params.output_bit_depth.clone() },
                 "output_format": output_format
             }
         }),
