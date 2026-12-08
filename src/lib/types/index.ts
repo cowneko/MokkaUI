@@ -66,6 +66,20 @@ export type RegionalPromptShape = "box" | "circle" | "lasso";
  */
 export type RegionalPromptStrategy = "conditioning" | "inpaint_chain" | "composition_cast";
 
+/**
+ * What one drawn region does inside a composition-cast run. The verified
+ * pipeline (see `comfyui-prompt-engineer` → `references/faithful_oneshot_nodes.md`)
+ * is not just one pass per figure: after the figures it runs small repair passes
+ * over the same frame.
+ * - `figure`  cast a character into the mask (depth ControlNet re-applied).
+ * - `retouch` fix what the casting pass produced (face, hands, sleeves) at lower
+ *   denoise and much weaker ControlNet, blended back over the running frame.
+ * - `erase`   remove a stray object and fill the hole with the region's own
+ *   tags (background). No ControlNet — the reference depth no longer describes
+ *   that area — and the mask is dilated so the object's edges are covered.
+ */
+export type CompositionCastPass = "figure" | "retouch" | "erase";
+
 export interface RegionalPromptPoint {
   x: number;
   y: number;
@@ -87,6 +101,12 @@ export interface RegionalPromptSelection {
    * convenience plus the source of the finish-stage cast names.
    */
   characterId?: string;
+  /**
+   * Role of this region in a composition-cast run (default `figure`). Repair
+   * and erase regions are how the verified pipeline fixes what the casting
+   * passes got wrong — see `CompositionCastPass`.
+   */
+  castPass?: CompositionCastPass;
 }
 
 /**
@@ -108,8 +128,27 @@ export interface CompositionCastSettings {
   castDenoise: number;
   /** GrowMask dilation in pixels applied to each figure mask. */
   growMaskBy: number;
+  /**
+   * Gaussian sigma in image pixels used to feather every mask before it reaches
+   * the sampler. The verified graph does this with MaskToImage → ImageBlur →
+   * ImageToMask (sigma 4.0); a feathered mask is what lets a pass inpaint the
+   * output of the previous pass without the hard edge turning into a scar.
+   */
+  maskSoftnessPx: number;
   /** Seam feather in image pixels when the parallel casting passes are merged. */
   seamFeatherPx: number;
+  /** Chain each casting pass onto the previous one (verified) instead of casting every figure from the base frame and merging. */
+  chainCastPasses: boolean;
+  /** ControlNet weight for retouch passes (weak: the frame is already correct). */
+  retouchControlStrength: number;
+  /** ControlNet end percentile for retouch passes. */
+  retouchControlEndPercent: number;
+  /** Denoise of retouch passes (0.8 fixes anatomy without moving the figure). */
+  retouchDenoise: number;
+  /** GrowMask dilation for erase passes, wider than a figure mask. */
+  eraseGrowMaskBy: number;
+  /** Denoise of erase passes. */
+  eraseDenoise: number;
   /** Denoise of the whole-frame finish pass (0.55 keeps geometry, restyles). */
   finishDenoise: number;
   finishSteps: number;

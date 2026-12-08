@@ -91,7 +91,11 @@ fn cast_params() -> GenerationParams {
         checkpoint: CHECKPOINT.to_string(),
         input_image: Some("composition_cast_input_0.png".to_string()),
         mask_image: Some("composition_cast_mask_0.png".to_string()),
-        grow_mask_by: Some(6),
+        // The verified casting passes do NOT dilate. The mask edge is feathered
+        // in the mask PNG itself (the graph's MaskToImage → ImageBlur →
+        // ImageToMask block), which softens the seam without eating into the
+        // neighbouring figure the way GrowMask does.
+        grow_mask_by: Some(0),
         sampler_name: "euler".to_string(),
         scheduler: "normal".to_string(),
         steps: 26,
@@ -103,6 +107,28 @@ fn cast_params() -> GenerationParams {
         model_architecture: "illustrious".to_string(),
         controlnet: Some(depth_control_net(0.55, 0.75)),
         ..Default::default()
+    }
+}
+
+/// Stage 2b: a repair pass over a face, hands or a sleeve. Same shape as a
+/// casting pass but lower denoise and a much weaker depth guide — the frame is
+/// already correct, only the anatomy inside the mask has to be rebuilt.
+fn retouch_params() -> GenerationParams {
+    GenerationParams {
+        denoise: 0.8,
+        controlnet: Some(depth_control_net(0.4, 0.7)),
+        ..cast_params()
+    }
+}
+
+/// Stage 2c: removing a stray object. The mask is dilated so the object's edges
+/// are covered, and there is no depth guide: the reference depth map still
+/// contains the object, so applying it would simply draw the object back.
+fn erase_params() -> GenerationParams {
+    GenerationParams {
+        grow_mask_by: Some(8),
+        controlnet: None,
+        ..cast_params()
     }
 }
 
@@ -210,7 +236,6 @@ fn cast_stage_inpaints_one_figure_and_keeps_the_depth_guide() {
     for class in [
         "LoadImage",
         "LoadImageMask",
-        "GrowMask",
         "ImageScale",
         "VAEEncode",
         "SetLatentNoiseMask",
@@ -239,15 +264,82 @@ fn cast_stage_inpaints_one_figure_and_keeps_the_depth_guide() {
     let grow = workflow
         .as_object()
         .and_then(|m| m.values().find(|n| n["class_type"] == "GrowMask"));
-    assert_eq!(
-        grow.map(|n| n["inputs"]["expand"].as_u64()),
-        Some(Some(6)),
-        "GrowMask must expand by the settings' mask growth"
+    assert!(
+        grow.is_none(),
+        "a casting pass must not dilate: the feather lives in the mask PNG, and \
+         GrowMask would eat into the neighbouring figure"
     );
 
     let (_, apply) = find_class(&workflow, "ControlNetApplyAdvanced").expect("a ControlNet apply");
     assert_eq!(apply["inputs"]["strength"].as_f64(), Some(0.55));
     assert_eq!(apply["inputs"]["end_percent"].as_f64(), Some(0.75));
+}
+
+#[test]
+fn retouch_stage_repairs_with_a_weak_guide_and_no_dilation() {
+    let workflow = build_workflow(&retouch_params(), 1050, false);
+    dump("retouch", &workflow);
+    let counts = class_counts(&workflow);
+
+    // Same inpaint shape as a casting pass: it is the sampler settings that
+    // change, not the graph.
+    for class in ["LoadImage", "LoadImageMask", "VAEEncode", "SetLatentNoiseMask", "KSampler"] {
+        assert!(
+            counts.contains_key(class),
+            "retouch stage lost {class}; got {:?}",
+            counts.keys().collect::<Vec<_>>()
+        );
+    }
+
+    let (_, sampler) = find_class(&workflow, "KSampler").expect("a KSampler");
+    assert_eq!(
+        sampler["inputs"]["denoise"].as_f64(),
+        Some(0.8),
+        "0.8 rebuilds anatomy in place; at casting denoise the whole figure moves"
+    );
+
+    let (_, apply) = find_class(&workflow, "ControlNetApplyAdvanced").expect("a ControlNet apply");
+    assert_eq!(
+        apply["inputs"]["strength"].as_f64(),
+        Some(0.4),
+        "the depth guide is halved for a repair: it must hold the pose, not re-draw the figure"
+    );
+    assert_eq!(apply["inputs"]["end_percent"].as_f64(), Some(0.7));
+}
+
+#[test]
+fn erase_stage_drops_the_depth_guide_and_dilates_the_mask() {
+    let workflow = build_workflow(&erase_params(), 1060, false);
+    dump("erase", &workflow);
+    let counts = class_counts(&workflow);
+
+    for class in [
+        "ControlNetApplyAdvanced",
+        "ControlNetLoader",
+        "DepthAnythingV2Preprocessor",
+    ] {
+        assert!(
+            !counts.contains_key(class),
+            "an erase pass must carry no depth guide: {class} would paint the removed object back"
+        );
+    }
+    // The pass still inpaints: the frame and the (dilated) mask are enough.
+    for class in ["LoadImage", "LoadImageMask", "GrowMask", "VAEEncode", "SetLatentNoiseMask"] {
+        assert!(
+            counts.contains_key(class),
+            "erase stage lost {class}; got {:?}",
+            counts.keys().collect::<Vec<_>>()
+        );
+    }
+
+    let grow = workflow
+        .as_object()
+        .and_then(|m| m.values().find(|n| n["class_type"] == "GrowMask"));
+    assert_eq!(
+        grow.map(|n| n["inputs"]["expand"].as_u64()),
+        Some(Some(8)),
+        "an erase mask has to cover the object's antialiased edge"
+    );
 }
 
 #[test]
@@ -345,6 +437,8 @@ fn dump_stage_graphs_for_a_live_run() {
     let stages = [
         ("composition", composition_params(), 20261207),
         ("cast", cast_params(), 1040),
+        ("retouch", retouch_params(), 1050),
+        ("erase", erase_params(), 1060),
         ("finish", finish_params(), 20261214),
     ];
     for (name, params, seed) in stages {

@@ -26,7 +26,7 @@
  * pure parts so they can be unit-tested without a GPU.
  */
 
-import type { CompositionCastSettings, RegionalPromptSelection } from "../types/index.js";
+import type { CompositionCastPass, CompositionCastSettings, RegionalPromptSelection } from "../types/index.js";
 
 export const DEFAULT_COMPOSITION_CAST_SETTINGS: CompositionCastSettings = {
   referenceImage: null,
@@ -35,8 +35,18 @@ export const DEFAULT_COMPOSITION_CAST_SETTINGS: CompositionCastSettings = {
   castControlStrength: 0.55,
   castControlEndPercent: 0.75,
   castDenoise: 0.85,
-  growMaskBy: 6,
+  // The verified casting passes do NOT dilate: the mask edge is softened
+  // instead (see `maskSoftnessPx`), which grows the influence without eating
+  // into the neighbouring figure.
+  growMaskBy: 0,
+  maskSoftnessPx: 4,
   seamFeatherPx: 6,
+  chainCastPasses: true,
+  retouchControlStrength: 0.4,
+  retouchControlEndPercent: 0.7,
+  retouchDenoise: 0.8,
+  eraseGrowMaskBy: 8,
+  eraseDenoise: 0.85,
   finishDenoise: 0.55,
   finishSteps: 30,
   finishCfg: 4.5,
@@ -49,6 +59,53 @@ export const DEFAULT_COMPOSITION_CAST_SETTINGS: CompositionCastSettings = {
   keepStageImages: false,
 };
 
+/** Region role, defaulting to a casting pass. */
+export function castPassKind(region: RegionalPromptSelection): CompositionCastPass {
+  return region.castPass ?? "figure";
+}
+
+/** Whether this pass' output is blended back over the running frame. */
+export function castPassBlendsBack(region: RegionalPromptSelection): boolean {
+  return castPassKind(region) !== "figure";
+}
+
+/** Denoise for one pass: figures repaint, repairs touch up, erasures refill. */
+export function castPassDenoise(settings: CompositionCastSettings, region: RegionalPromptSelection): number {
+  switch (castPassKind(region)) {
+    case "retouch":
+      return settings.retouchDenoise;
+    case "erase":
+      return settings.eraseDenoise;
+    default:
+      return settings.castDenoise;
+  }
+}
+
+/** Mask dilation for one pass; erasures need to cover the removed object. */
+export function castPassGrow(settings: CompositionCastSettings, region: RegionalPromptSelection): number {
+  return castPassKind(region) === "erase" ? settings.eraseGrowMaskBy : settings.growMaskBy;
+}
+
+/**
+ * Whether the depth ControlNet guides this pass. An erase pass removes
+ * something the reference depth map still contains (a sword that should not be
+ * there), so guiding it with that map would just draw the object back.
+ */
+export function castPassUsesControlNet(region: RegionalPromptSelection): boolean {
+  return castPassKind(region) !== "erase";
+}
+
+/** ControlNet weight/window for one pass. */
+export function castPassControl(
+  settings: CompositionCastSettings,
+  region: RegionalPromptSelection,
+): { strength: number; endPercent: number } {
+  if (castPassKind(region) === "retouch") {
+    return { strength: settings.retouchControlStrength, endPercent: settings.retouchControlEndPercent };
+  }
+  return { strength: settings.castControlStrength, endPercent: settings.castControlEndPercent };
+}
+
 /**
  * Danbooru-style count tag for a figure count. Tagging the count keeps the head
  * count stable; leaving it out is the fastest way to lose or invent a head.
@@ -59,23 +116,27 @@ export function castCountTag(figureCount: number): string {
 }
 
 /**
- * Count tag used *inside* a casting pass: the frame holds `figureCount` figures
- * but only one of them is being painted, so the pass is told about the others
- * (3 figures -> `2girls`). Verified on the three-figure cast.
+ * Count tag used *inside* a masked pass. The mask holds one subject, so the
+ * pass is told `1girl` — never the frame's count and never the neighbour count.
+ * The verified graph drives every casting pass with `1girl`; carrying the
+ * frame's `3girls` (or `2girls`) into a mask is what summons the other
+ * characters inside it: measured on the three-figure cast, frame-count prompts
+ * take the finished frame from MAD 7.8 to 25.7 against the accepted result.
  */
-export function castNeighbourCountTag(figureCount: number): string {
-  return castCountTag(Math.max(1, figureCount - 1));
+export function castMaskCountTag(): string {
+  return "1girl";
 }
 
 /**
- * Prompt for one casting pass: that figure's own tags plus the neighbour count
- * tag. The rest of the frame stays untouched because it is outside the mask.
+ * Prompt for one casting pass: that figure's own tags plus the in-mask count
+ * tag. The rest of the frame stays untouched because it is outside the mask, so
+ * the scene prompt is deliberately NOT repeated here — it belongs to the
+ * composition and finish passes.
  */
 export function castFigurePrompt(region: RegionalPromptSelection, figureCount: number): string {
   const tags = region.text.trim().replace(/,\s*$/, "");
-  const glue = castNeighbourCountTag(figureCount);
-  if (!tags) return glue;
-  if (!glue) return tags;
+  const glue = castMaskCountTag();
+  if (!tags) return figureCount > 1 ? castCountTag(figureCount) : glue;
   return `${tags}, ${glue}`;
 }
 
@@ -195,7 +256,10 @@ export function castMaskUnionPercent(regions: RegionalPromptSelection[]): number
   const cell = 100;
   const grid = new Uint8Array(cell * cell);
   const clamp = (v: number) => Math.max(0, Math.min(1, v));
-  for (const region of regions) {
+  // Only casting regions count towards the budget: retouch and erase boxes are
+  // small patches over work already done, and they overlap a figure box on purpose.
+  const castRegions = regions.filter((region) => castPassKind(region) === "figure");
+  for (const region of castRegions) {
     if (region.shape === "lasso" && region.points && region.points.length >= 3) {
       const xs = region.points.map((p) => clamp(p.x));
       const ys = region.points.map((p) => clamp(p.y));

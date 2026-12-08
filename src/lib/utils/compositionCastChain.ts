@@ -1,20 +1,40 @@
 /**
  * Drives one composition-cast run as a chain of ComfyUI jobs.
  *
+ * The structure is the one verified end-to-end by hand and documented in the
+ * `comfyui-prompt-engineer` skill (`references/faithful_oneshot_nodes.md`).
  * The Rust backend emits one graph per `GenerationParams`, and a graph carries
  * one `model_architecture`, so the two model families of this pipeline (an
  * Illustrious-class base + cast, an Anima finish) have to be separate jobs —
  * exactly the shape `regionalInpaintChain.ts` already uses. Job order:
  *
- *   1 composition  txt2img   + depth ControlNet from the composition reference
- *   N casting      inpaint   one job per drawn region, mask from the region
- *   1 finish       img2img   Anima split weights, no ControlNet
+ *   1 composition  txt2img   + depth ControlNet 0.8 (end 0.8) from the
+ *                            composition reference. That image is used ONLY as
+ *                            the depth source, never as pixels, so it cannot
+ *                            leak the reference's identities.
+ *   N passes       inpaint   one job per drawn region. `figure` regions cast a
+ *                            character (ControlNet 0.55, denoise 0.85) and chain
+ *                            onto the previous pass' frame; `retouch` regions fix
+ *                            what a cast got wrong (weak ControlNet 0.4, denoise
+ *                            0.8) and `erase` regions remove a stray object (no
+ *                            ControlNet, dilated mask). The repairs are blended
+ *                            back over the running frame, matching the verified
+ *                            graph's ImageCompositeMasked nodes — this fork has
+ *                            no such node, so the blend happens here.
+ *   1 finish       img2img   Anima split weights, denoise 0.55, no ControlNet.
  *
- * Each casting job uploads the previous job's output and its own mask to the
- * engine input dir, so the engine sees plain filenames, as the reference graphs
- * do. Only the final job is kept in the gallery unless the user asks for every
- * stage (`keepStageImages`), and facefix / detail segments / upscaling are
- * deferred to the finish job so they never re-noise an unfinished frame.
+ * Every mask is feathered (gaussian) before upload — the front-end equivalent of
+ * the verified graph's MaskToImage → ImageBlur → ImageToMask block. That soft
+ * edge is what lets a pass inpaint the previous pass' frame at denoise 0.85
+ * without the seam turning into a scar; with hard masks, chaining melts faces,
+ * which is why `chainCastPasses: false` exists as the alternative (every region
+ * cast from the base frame, merged with a feathered seam).
+ *
+ * Each job uploads its input frame and mask to the engine input dir, so the
+ * engine sees plain filenames, as the reference graphs do. Only the final job is
+ * kept in the gallery unless the user asks for every stage (`keepStageImages`),
+ * and facefix / detail segments / upscaling are deferred to the finish job so
+ * they never re-noise an unfinished frame.
  */
 
 import { getPresetModel, getPresetPreprocessor } from "../config/controlnet-presets.js";
@@ -25,10 +45,15 @@ import type {
   GenerationParams,
   RegionalPromptSelection,
   CompositionCastSettings,
+  CompositionCastPass,
 } from "../types/index.js";
 import { uploadImageBytes } from "./api.js";
 import { renderRegionMaskPngBytes } from "./regionalMask.js";
-import { compositeCastResults, type CastCompositeLayer } from "./compositionCastComposite.js";
+import {
+  compositeCastResults,
+  featherMaskPngBytes,
+  type CastCompositeLayer,
+} from "./compositionCastComposite.js";
 import { regionalChainStepSeed } from "./regionalChainSeed.js";
 import {
   tempOutputToUploadBytes,
@@ -38,6 +63,12 @@ import {
 import {
   castFigurePrompt,
   castFinishPrompt,
+  castPassBlendsBack,
+  castPassControl,
+  castPassDenoise,
+  castPassGrow,
+  castPassKind,
+  castPassUsesControlNet,
   resolveFinishTrio,
   replaceQualityTags,
   type FinishModelTrio,
@@ -179,11 +210,6 @@ export async function runCompositionCast(input: {
   });
   stages.push({ phase: "composition", index: 1, label: "Composition", promptId: base.promptId, seed: base.seed });
 
-  // Every casting pass starts from the SAME base frame. Chaining pass N+1 onto
-  // pass N's output makes the drift compound — the depth ControlNet is applied to
-  // a frame it no longer matches, which is what melts faces at cast denoise. The
-  // reference graphs cast in parallel for the same reason; the pieces are merged
-  // back together below.
   callbacks.onWaitingForOutput?.();
   await waitForPromptCompletion(base.promptId, 900_000);
   const baseOut = await waitForPromptOutput(base.promptId);
@@ -191,35 +217,79 @@ export async function runCompositionCast(input: {
   const baseBytes = await tempOutputToUploadBytes(baseOut[0]);
   const baseUpload = await uploadImageBytes(baseBytes, `composition_cast_base_${Date.now()}.png`);
   const baseImage = baseUpload.name;
-  const figureCount = regions.length;
 
+  // Verified pass order: every figure first, then the small repairs, then the
+  // erasures. A repair only makes sense once its figure has been cast, and an
+  // erasure last so a late figure cannot re-draw the object over the patch.
+  const passOrder: CompositionCastPass[] = ["figure", "retouch", "erase"];
+  const ordered = passOrder.flatMap((kind) => regions.filter((r) => castPassKind(r) === kind));
+  // Labels and card clauses arrive aligned to `regions`, so every lookup by pass
+  // index has to go back through the region it came from.
+  const sourceIndex = ordered.map((r) => regions.indexOf(r));
+  const figureIndexes = ordered
+    .map((r, i) => (castPassKind(r) === "figure" ? i : -1))
+    .filter((i) => i >= 0);
+  const figureCount = figureIndexes.length || 1;
+
+  // The running frame every later pass works on. Casting passes chain onto each
+  // other (pass N+1 inpaints pass N's frame) as the verified graph does; the
+  // soft mask edge is what keeps that compounding drift from showing.
+  let frameImage = baseImage;
+  let frameBytes = baseBytes;
   const castLayers: CastCompositeLayer[] = [];
 
-  for (let i = 0; i < regions.length; i++) {
+  for (let i = 0; i < ordered.length; i++) {
     if (cancelled()) return { stages, finalPromptId: null, cancelled: true };
 
-    const region = regions[i];
-    const maskBytes = await renderRegionMaskPngBytes(region, generation.width, generation.height);
-    const maskUpload = await uploadImageBytes(
-      maskBytes,
-      `composition_cast_mask_${i}_${Date.now()}.png`,
-    );
+    const region = ordered[i];
+    const kind = castPassKind(region);
+    const hardMask = await renderRegionMaskPngBytes(region, generation.width, generation.height);
+    const maskBytes = await featherMaskPngBytes(hardMask, generation.width, generation.height, settings.maskSoftnessPx);
+    const maskUpload = await uploadImageBytes(maskBytes, `composition_cast_mask_${i}_${Date.now()}.png`);
 
-    const label = `Cast ${i + 1}/${regions.length}${characterNames[i] ? ` · ${characterNames[i]}` : ""}`;
+    const parallelFigure = kind === "figure" && !settings.chainCastPasses;
+    const inputImage = parallelFigure ? baseImage : frameImage;
+
+    const control = castPassControl(settings, region);
+    const who = characterNames[sourceIndex[i]] ?? "";
+    const passWord = kind === "figure" ? "Cast" : kind === "retouch" ? "Retouch" : "Erase";
+    const label = `${passWord} ${i + 1}/${ordered.length}${who ? ` · ${who}` : ""}`;
+    // Every masked pass — cast, retouch or erase — is prompted on its own
+    // content: card quality tags plus this box's tags, and for a figure/retouch
+    // box the in-mask count tag (`1girl`). The scene prompt is NOT repeated
+    // here. Measured against the accepted frame, repeating it (with the frame's
+    // `3girls`) drags the other characters into the mask: MAD 7.8 -> 25.7.
+    // The scene still reaches the model twice, in the composition pass and in
+    // the finish pass, which is where it belongs.
+    const regionTags =
+      kind === "erase" ? region.text.trim() : castFigurePrompt(region, figureCount);
+    const maskedPassPositive = (): string => {
+      const quality = generation.autoQualityTags
+        ? (generation.isAnima ? generation.animaPositiveQuality : generation.customIllustriousPositiveQuality)
+        : "";
+      return [quality.trim(), regionTags].filter(Boolean).join(", ");
+    };
+    // A box with no tags of its own has nothing to say about its content, so it
+    // falls back to the scene prompt rather than painting a bare `1girl`.
+    const positivePrompt = region.text.trim() ? maskedPassPositive() : baseParams.positive_prompt;
     const params: GenerationParams = {
       ...baseParams,
       mode: "inpainting",
-      input_image: baseImage,
+      input_image: inputImage,
       mask_image: maskUpload.name,
-      grow_mask_by: settings.growMaskBy,
-      denoise: settings.castDenoise,
+      grow_mask_by: castPassGrow(settings, region),
+      denoise: castPassDenoise(settings, region),
       seed: regionalChainStepSeed(baseSeed, i + 1),
-      // The figure's own tags sit at the end of the prompt: the tag block that
-      // lands inside the mask wants the strongest attention slot.
-      positive_prompt: castFigurePrompt(region, figureCount)
-        ? `${baseParams.positive_prompt}, ${castFigurePrompt(region, figureCount)}`
-        : baseParams.positive_prompt,
-      controlnet: buildCastControlNet(settings, "cast"),
+      positive_prompt: positivePrompt,
+      // An erase pass gets no ControlNet: the reference depth map still contains
+      // the object being removed, so guiding with it draws the object back.
+      controlnet: castPassUsesControlNet(region)
+        ? {
+            ...buildCastControlNet(settings, "cast"),
+            strength: control.strength,
+            end_percent: control.endPercent,
+          }
+        : null,
     };
     deferPostProcessing(params);
 
@@ -236,23 +306,38 @@ export async function runCompositionCast(input: {
     await waitForPromptCompletion(submitted.promptId, 900_000);
     const castOut = await waitForPromptOutput(submitted.promptId);
     if (!castOut?.length) throw new Error(`Casting pass ${i + 1} produced no output image`);
-    castLayers.push({ imageBytes: await tempOutputToUploadBytes(castOut[0]), region, maskBytes });
+    const outBytes = await tempOutputToUploadBytes(castOut[0]);
+
+    if (parallelFigure) {
+      castLayers.push({ imageBytes: outBytes, region, maskBytes });
+      continue;
+    }
+    if (castPassBlendsBack(region)) {
+      // Repair and erase passes keep everything outside their mask: the frame is
+      // reassembled here instead of in the graph (ImageCompositeMasked in the
+      // verified graph), then uploaded as the frame for the next pass.
+      const blended = await compositeCastResults(frameBytes, [{ imageBytes: outBytes, region, maskBytes }], 0);
+      frameBytes = blended.bytes;
+      frameImage = (await uploadImageBytes(blended.bytes, `composition_cast_frame_${i}_${Date.now()}.png`)).name;
+      continue;
+    }
+    frameBytes = outBytes;
+    frameImage = (await uploadImageBytes(outBytes, `composition_cast_frame_${i}_${Date.now()}.png`)).name;
   }
 
   if (cancelled()) return { stages, finalPromptId: null, cancelled: true };
 
-  // Reassemble the parallel passes: base frame, then each figure where its own
-  // mask says it belongs, with a feathered seam.
-  const merged = await compositeCastResults(baseBytes, castLayers, settings.seamFeatherPx);
-  const castImage = await uploadImageBytes(
-    merged.bytes,
-    `composition_cast_merged_${Date.now()}.png`,
-  );
-  const previousImage = baseImage;
+  // Parallel mode: base frame, then each figure where its own mask says it
+  // belongs, with a feathered seam.
+  let castImage = frameImage;
+  if (castLayers.length) {
+    const merged = await compositeCastResults(baseBytes, castLayers, settings.seamFeatherPx);
+    castImage = (await uploadImageBytes(merged.bytes, `composition_cast_merged_${Date.now()}.png`)).name;
+  }
 
   const finish = generation.toParams({ includeConditioningRegions: false, outsidePausedRun: true });
   finish.mode = "img2img";
-  finish.input_image = castImage.name || previousImage || "";
+  finish.input_image = castImage;
   finish.mask_image = null;
   finish.denoise = settings.finishDenoise;
   finish.steps = settings.finishSteps;
@@ -260,7 +345,7 @@ export async function runCompositionCast(input: {
   finish.sampler_name = settings.finishSampler;
   finish.scheduler = settings.finishScheduler;
   finish.batch_size = 1;
-  finish.seed = regionalChainStepSeed(baseSeed, regions.length + 1);
+  finish.seed = regionalChainStepSeed(baseSeed, ordered.length + 1);
   finish.controlnet = null;
   finish.style_transfer_enabled = false;
   finish.grow_mask_by = 6;
@@ -274,9 +359,14 @@ export async function runCompositionCast(input: {
     finish.positive_prompt = replaceQualityTags(baseParams.positive_prompt, from, generation.animaPositiveQuality);
     finish.negative_prompt = replaceQualityTags(baseParams.negative_prompt, fromNeg, generation.animaNegativeQuality);
   }
+  // The finish pass names the cast characters. Retouch and erase regions are not
+  // characters, so only the figure passes contribute names here.
+  const figureCastNames = figureIndexes
+    .map((i) => characterClauses[sourceIndex[i]] || characterNames[sourceIndex[i]])
+    .filter((v): v is string => !!v);
   finish.positive_prompt = castFinishPrompt({
     qualityPositive: "",
-    castNames: characterClauses.filter(Boolean).length ? characterClauses : characterNames,
+    castNames: figureCastNames.length ? figureCastNames : characterClauses.filter(Boolean),
     sceneClause: finish.positive_prompt,
     figureCount,
   });

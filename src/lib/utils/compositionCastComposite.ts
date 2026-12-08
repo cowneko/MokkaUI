@@ -55,6 +55,90 @@ function boxBlurAlpha(alpha: Float32Array, width: number, height: number, radius
   }
 }
 
+/**
+ * Separable gaussian on a single channel. This is the front-end equivalent of
+ * the verified graph's MaskToImage → ImageBlur(sigma 4.0) → ImageToMask: a soft
+ * mask makes `SetLatentNoiseMask` ramp the noise across the edge instead of
+ * switching it on at a hard line, and that ramp is what lets a pass inpaint the
+ * output of the pass before it without leaving a scar.
+ */
+function gaussianBlurAlpha(alpha: Float32Array, width: number, height: number, sigma: number): void {
+  if (sigma <= 0) return;
+  const radius = Math.max(1, Math.ceil(sigma * 3));
+  const kernel: number[] = [];
+  let total = 0;
+  for (let i = -radius; i <= radius; i++) {
+    const v = Math.exp((-0.5 * i * i) / (sigma * sigma));
+    kernel.push(v);
+    total += v;
+  }
+  for (let i = 0; i < kernel.length; i++) kernel[i] /= total;
+
+  const blurLine = (get: (i: number) => number, span: number, put: (i: number, v: number) => void) => {
+    const out = new Float32Array(span);
+    for (let i = 0; i < span; i++) {
+      let sum = 0;
+      for (let k = -radius; k <= radius; k++) {
+        // Clamp at the border: a mask touching the frame edge must stay filled
+        // there, not fade into the padding.
+        const j = Math.min(span - 1, Math.max(0, i + k));
+        sum += get(j) * kernel[k + radius];
+      }
+      put(i, sum);
+    }
+    for (let i = 0; i < span; i++) put(i, out[i]);
+  };
+
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    blurLine((x) => alpha[row + x], width, (x, v) => (alpha[row + x] = v));
+  }
+  for (let x = 0; x < width; x++) {
+    blurLine((y) => alpha[y * width + x], height, (y, v) => (alpha[y * width + x] = v));
+  }
+}
+
+/**
+ * Re-encode a mask PNG with its edges feathered by `sigmaPx` (image pixels).
+ * The softened PNG is what gets uploaded, so the graph needs no ImageBlur node
+ * and the same bytes can drive the front-end blend.
+ */
+export async function featherMaskPngBytes(
+  maskBytes: number[],
+  width: number,
+  height: number,
+  sigmaPx: number,
+): Promise<number[]> {
+  if (sigmaPx <= 0) return maskBytes;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Canvas 2D is unavailable, cannot feather the mask");
+  const bitmap = await decode(maskBytes);
+  ctx.clearRect(0, 0, width, height);
+  ctx.drawImage(bitmap, 0, 0, width, height);
+  bitmap.close?.();
+  const frame = ctx.getImageData(0, 0, width, height);
+  const alpha = new Float32Array(width * height);
+  for (let i = 0, p = 0; i < frame.data.length; i += 4, p++) {
+    const luma = (frame.data[i] * 3 + frame.data[i + 1] + frame.data[i + 2]) / 5 / 255;
+    alpha[p] = Math.max(luma, frame.data[i + 3] / 255);
+  }
+  gaussianBlurAlpha(alpha, width, height, sigmaPx);
+  for (let i = 0, p = 0; i < frame.data.length; i += 4, p++) {
+    const v = Math.round(Math.min(1, Math.max(0, alpha[p])) * 255);
+    frame.data[i] = v;
+    frame.data[i + 1] = v;
+    frame.data[i + 2] = v;
+    frame.data[i + 3] = 255;
+  }
+  ctx.putImageData(frame, 0, 0);
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+  if (!blob) throw new Error("Failed to encode the feathered mask");
+  return Array.from(new Uint8Array(await blob.arrayBuffer()));
+}
+
 function bytesToBlob(bytes: number[]): Blob {
   return new Blob([new Uint8Array(bytes)], { type: "image/png" });
 }

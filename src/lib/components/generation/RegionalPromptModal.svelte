@@ -5,8 +5,13 @@
   import { savedCharacters } from "../../stores/savedCharacters.svelte.js";
   import { uploadImageBytes } from "../../utils/api.js";
   import { gallery } from "../../stores/gallery.svelte.js";
-  import { castMaskUnionPercent } from "../../utils/compositionCast.js";
-  import type { CompositionCastSettings, RegionalPromptSelection, RegionalPromptShape } from "../../types/index.js";
+  import { castMaskUnionPercent, castPassKind } from "../../utils/compositionCast.js";
+  import type {
+    CompositionCastPass,
+    CompositionCastSettings,
+    RegionalPromptSelection,
+    RegionalPromptShape,
+  } from "../../types/index.js";
 
   interface Props {
     onclose: () => void;
@@ -50,6 +55,19 @@
     cardPromptApplied.set(region.id, card.prompt);
   }
 
+  /** What this region does in a cast run (regions default to casting a figure). */
+  function selectedPassKind(region: RegionalPromptSelection): CompositionCastPass {
+    return castPassKind(region);
+  }
+
+  function regionIsPass(region: RegionalPromptSelection, pass: CompositionCastPass): boolean {
+    return selectedPassKind(region) === pass;
+  }
+
+  function setRegionPass(region: RegionalPromptSelection, pass: CompositionCastPass): void {
+    region.castPass = pass === "figure" ? undefined : pass;
+  }
+
   /** Pick the composition reference: upload it to the engine and keep a local preview. */
   async function pickCastReference(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
@@ -86,7 +104,16 @@
     { key: "castDenoise", label: "generation.regional.cast_denoise", min: 0.5, max: 1, step: 0.01, digits: 2 },
     { key: "finishDenoise", label: "generation.regional.finish_denoise", min: 0.3, max: 0.8, step: 0.01, digits: 2 },
     { key: "growMaskBy", label: "generation.regional.cast_grow", min: 0, max: 32, step: 1, digits: 0 },
+    { key: "maskSoftnessPx", label: "generation.regional.cast_soft", min: 0, max: 12, step: 1, digits: 0 },
+    { key: "eraseGrowMaskBy", label: "generation.regional.cast_erase_grow", min: 0, max: 32, step: 1, digits: 0 },
     { key: "seamFeatherPx", label: "generation.regional.cast_seam", min: 0, max: 24, step: 1, digits: 0 },
+  ];
+
+  /** What a drawn region does in a cast run; defaults to casting a figure. */
+  const CAST_PASSES: Array<{ key: CompositionCastPass; label: string }> = [
+    { key: "figure", label: "generation.regional.cast_pass_figure" },
+    { key: "retouch", label: "generation.regional.cast_pass_retouch" },
+    { key: "erase", label: "generation.regional.cast_pass_erase" },
   ];
 
   function castValue(key: keyof CompositionCastSettings): number {
@@ -920,6 +947,14 @@
               <label class="flex items-center gap-1.5 text-[10px] text-neutral-400">
                 <input
                   type="checkbox"
+                  bind:checked={generation.compositionCast.chainCastPasses}
+                  class="h-3.5 w-3.5 rounded border-neutral-600 bg-neutral-900 accent-emerald-500"
+                />
+                {locale.t("generation.regional.cast_chain")}
+              </label>
+              <label class="flex items-center gap-1.5 text-[10px] text-neutral-400">
+                <input
+                  type="checkbox"
                   bind:checked={generation.compositionCast.keepStageImages}
                   class="h-3.5 w-3.5 rounded border-neutral-600 bg-neutral-900 accent-emerald-500"
                 />
@@ -1197,6 +1232,21 @@
         {#if selectedRegion}
           <div class="shrink-0 space-y-2 rounded-lg border border-neutral-700 bg-neutral-900 p-3">
             {#if generation.effectiveRegionalStrategy === "composition_cast"}
+              <div class="mb-2">
+                <span class="block text-xs text-neutral-400">{locale.t("generation.regional.cast_pass_kind")}</span>
+                <div class="mt-1 flex gap-1">
+                  {#each CAST_PASSES as pass (pass.key)}
+                    <button
+                      type="button"
+                      class="rounded border px-2 py-1 text-[10px] transition-colors {regionIsPass(selectedRegion, pass.key) ? 'border-emerald-500 bg-emerald-500/15 text-emerald-200' : 'border-neutral-700 bg-neutral-950 text-neutral-300 hover:border-neutral-500'}"
+                      onclick={() => setRegionPass(selectedRegion, pass.key)}
+                    >
+                      {locale.t(pass.label)}
+                    </button>
+                  {/each}
+                </div>
+                <p class="mt-1 text-[10px] text-neutral-500">{locale.t(`generation.regional.cast_pass_${selectedPassKind(selectedRegion)}_hint`)}</p>
+              </div>
               <label class="block text-xs text-neutral-400">
                 {locale.t("generation.regional.cast_bind_character")}
                 <select
