@@ -68,7 +68,9 @@ import {
   castPassDenoise,
   castPassGrow,
   castPassKind,
+  castPassNegative,
   castPassUsesControlNet,
+  castStyleAnchor,
   resolveFinishTrio,
   replaceQualityTags,
   type FinishModelTrio,
@@ -267,7 +269,17 @@ export async function runCompositionCast(input: {
       const quality = generation.autoQualityTags
         ? (generation.isAnima ? generation.animaPositiveQuality : generation.customIllustriousPositiveQuality)
         : "";
-      return [quality.trim(), regionTags].filter(Boolean).join(", ");
+      const parts = [quality.trim(), regionTags];
+      // A box that draws a subject inherits the scene's trailing style tag, so
+      // the repair is rendered in the same style as the frame around it. An
+      // erase box must NOT: the anchor asks for rendered detail, and the stage's
+      // job is to remove something. Measured — anchoring erase passes pushed the
+      // cleaned edge from MAD 22 to 48.
+      if (kind !== "erase") {
+        const anchor = castStyleAnchor(baseParams.positive_prompt);
+        if (anchor) parts.push(anchor);
+      }
+      return parts.filter(Boolean).join(", ");
     };
     // A box with no tags of its own has nothing to say about its content, so it
     // falls back to the scene prompt rather than painting a bare `1girl`.
@@ -281,6 +293,9 @@ export async function runCompositionCast(input: {
       denoise: castPassDenoise(settings, region),
       seed: regionalChainStepSeed(baseSeed, i + 1),
       positive_prompt: positivePrompt,
+      // Repair passes answer "fix this" by adding a figure, not just by
+      // rendering one badly, so they carry the anti-figure negative.
+      negative_prompt: castPassNegative(region, baseParams.negative_prompt),
       // An erase pass gets no ControlNet: the reference depth map still contains
       // the object being removed, so guiding with it draws the object back.
       controlnet: castPassUsesControlNet(region)

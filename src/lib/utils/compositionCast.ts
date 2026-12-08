@@ -116,6 +116,44 @@ export function castCountTag(figureCount: number): string {
 }
 
 /**
+ * The scene prompt's trailing style tag (typically `detailed anime
+ * illustration`), reused inside a box that draws a subject. A masked pass only
+ * sees its own tags, so it loses the style the rest of the frame was drawn
+ * with, and the repair comes back in a different render style than the frame
+ * around it. Measured on the accepted frame: adding this anchor to the figure
+ * and retouch boxes takes the face region from MAD 28.5 to 10.6 — the same
+ * number the hand-authored reference recipe gets.
+ */
+export function castStyleAnchor(scenePositive: string): string {
+  const tags = scenePositive.split(",").map((tag) => tag.trim()).filter(Boolean);
+  return tags.length > 0 ? tags[tags.length - 1] : "";
+}
+
+/**
+ * Extra negative terms for a repair pass (retouch or erase). A masked repair is
+ * the stage most likely to answer "fix this face" by adding *another* figure,
+ * because the surrounding cast is visible in the input frame and the mask is
+ * small. The verified graph appends these to every repair stage's negative and
+ * leaves the base/cast stages on the plain one.
+ */
+export const CAST_REPAIR_NEGATIVE_SUPPLEMENT = "extra person, extra head";
+
+/**
+ * Negative prompt for one masked pass. Casting passes keep the card's negative
+ * (they are ordinary inpaints); repair passes get the supplement above, because
+ * their failure mode is summoning a figure rather than rendering one badly.
+ */
+export function castPassNegative(
+  region: RegionalPromptSelection,
+  baseNegative: string,
+): string {
+  if (castPassKind(region) === "figure") return baseNegative;
+  const head = baseNegative.trim().replace(/,\s*$/, "");
+  if (head.includes("extra person")) return head;
+  return head ? `${head}, ${CAST_REPAIR_NEGATIVE_SUPPLEMENT}` : CAST_REPAIR_NEGATIVE_SUPPLEMENT;
+}
+
+/**
  * Count tag used *inside* a masked pass. The mask holds one subject, so the
  * pass is told `1girl` — never the frame's count and never the neighbour count.
  * The verified graph drives every casting pass with `1girl`; carrying the
@@ -128,16 +166,20 @@ export function castMaskCountTag(): string {
 }
 
 /**
- * Prompt for one casting pass: that figure's own tags plus the in-mask count
- * tag. The rest of the frame stays untouched because it is outside the mask, so
- * the scene prompt is deliberately NOT repeated here — it belongs to the
- * composition and finish passes.
+ * Prompt for one casting pass: the in-mask count tag, then that figure's own
+ * tags. The order is not cosmetic — the same tags with `1girl` moved to the end
+ * take the face region from MAD 10.6 to 28.7 against the accepted frame, because
+ * the count tag establishes a subject before its attributes are read. Every
+ * masked prompt in the verified graph writes it this way. The rest of the frame
+ * stays untouched because it is outside the mask, so the scene prompt is
+ * deliberately NOT repeated here — it belongs to the composition and finish
+ * passes.
  */
 export function castFigurePrompt(region: RegionalPromptSelection, figureCount: number): string {
   const tags = region.text.trim().replace(/,\s*$/, "");
   const glue = castMaskCountTag();
   if (!tags) return figureCount > 1 ? castCountTag(figureCount) : glue;
-  return `${tags}, ${glue}`;
+  return `${glue}, ${tags}`;
 }
 
 /**
