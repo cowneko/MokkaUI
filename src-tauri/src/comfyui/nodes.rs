@@ -271,10 +271,11 @@ pub const MISSING_INT8_FAST_NODES_MARKER: &str = "Required INT8-Fast custom node
 pub const MISSING_IPADAPTER_PLUS_NODES_MARKER: &str =
     "Required IP-Adapter Plus custom nodes failed to load";
 
-// INT8-Fast quantized diffusion model loader. Installed lazily from the model
-// settings panel rather than at setup: the pack is NVIDIA-only, so installing
-// it for everyone on AMD/Apple would be silent waste. Pre-quantized INT8/ConvRot
-// models (e.g. Flux2-Klein-9B-INT8-ConvRot from ComfyUI-INT8-Fast) cannot be
+// INT8-Fast quantized diffusion model loader. Provisioned at engine startup like every other
+// pack this app depends on (pageous, 2026-12-03: "just make it part of the package (will be
+// installed with MokkaUI/Comfyui)"); the call site still guards it with an NVIDIA probe, because
+// the pack is CUDA-only and installing it on AMD/Apple hosts would be silent waste. Pre-quantized
+// INT8/ConvRot models (e.g. Flux2-Klein-9B-INT8-ConvRot from ComfyUI-INT8-Fast) cannot be
 // loaded by the stock UNETLoader; the OTUNetLoaderW8A8 node handles them.
 // Ships no requirements.txt — pure Python; the clone is the entire install.
 const INT8_FAST_PACKAGES: &[RequiredCustomNodePackage] = &[RequiredCustomNodePackage {
@@ -283,8 +284,26 @@ const INT8_FAST_PACKAGES: &[RequiredCustomNodePackage] = &[RequiredCustomNodePac
     git_rev: "48a88b2fde88e986c6444fa1f51589b6089d04f3",
     source_subdir: None,
     verify_nodes: &["OTUNetLoaderW8A8"],
+    // The pack has no requirements.txt at this pin; its pip deps are declared by
+    // the shell in `INT8_FAST_RUNTIME_PACKAGES` below.
     requirements_file: "requirements.txt",
 }];
+
+/// Python modules the INT8-Fast pack imports but never declares (the pack has no
+/// requirements.txt at the pinned commit), as (import name, pip requirement).
+///
+/// `convrot.py` does `from scipy.linalg import hadamard`, and every caller wraps it
+/// in `try/except` that sets `_use_convrot = false`. A ConvRot checkpoint (files
+/// named `*-int8_convrot.safetensors`) quantised with a Hadamard rotation would then
+/// be dequantised as if it had none: no error, just a corrupted model. scipy is
+/// small, pure-ish and already present in ComfyUI's usual venv, so the shell
+/// declares it rather than shipping a silently wrong loader.
+///
+/// `triton` is deliberately absent: the pack guards that import with a fallback to
+/// `torch._int_mm` ("Triton not found, falling back to torch._int_mm"), so a missing
+/// triton costs speed and nothing else, and pulling a CUDA-toolchain wheel into every
+/// install would be far from free.
+const INT8_FAST_RUNTIME_PACKAGES: &[(&str, &str)] = &[("scipy", "scipy")];
 
 // IP-Adapter Plus for SD1.5 and SDXL style reference. Installed lazily from the
 // style reference panel: the pack is SDXL/SD1.5-only, so installing it for everyone
@@ -1060,11 +1079,98 @@ pub async fn verify_required_rife_nodes(
     ))
 }
 
+/// Path of the interpreter inside a virtualenv, mirroring how the engine itself is
+/// launched (`bin/python` on Unix, `Scripts/python.exe` on Windows).
+fn venv_python_bin(venv_path: &str) -> PathBuf {
+    let venv_base = Path::new(venv_path);
+    #[cfg(target_os = "windows")]
+    {
+        venv_base.join("Scripts").join("python.exe")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        venv_base.join("bin").join("python")
+    }
+}
+
+/// pip-install `requirement` into the ComfyUI venv unless its interpreter can
+/// already import `module`.
+///
+/// The probe makes this cheap and idempotent: on a venv that already has the module
+/// it is one `python -c "import x"` and no network. Written because INT8-Fast ships
+/// no requirements.txt, so `ensure_custom_node_package`'s requirements step — the one
+/// every other pack relies on — has nothing to read.
+async fn ensure_python_package(
+    venv_path: &str,
+    module: &str,
+    requirement: &str,
+    network_proxy: Option<&str>,
+    pip_index_url: Option<&str>,
+) -> Result<(), String> {
+    if venv_path.trim().is_empty() {
+        return Err(format!(
+            "Cannot install {}: ComfyUI venv_path is empty",
+            requirement
+        ));
+    }
+
+    let probe = tokio_command_no_window(venv_python_bin(venv_path))
+        .args(["-c", &format!("import {}", module)])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(|e| {
+            format!(
+                "Failed to probe the ComfyUI venv for {}: {}",
+                requirement, e
+            )
+        })?;
+    if probe.status.success() {
+        return Ok(());
+    }
+
+    log::info!(
+        "Installing {} for a ComfyUI custom node (not declared by the pack)",
+        requirement
+    );
+
+    let uv_path = find_uv_bin(venv_path).await;
+    let use_uv = uv_path.is_some();
+    let mut command = if let Some(uv_path) = uv_path {
+        let mut command = tokio_command_no_window(uv_path);
+        command
+            .args(["pip", "install", requirement])
+            .env("VIRTUAL_ENV", venv_path);
+        command
+    } else {
+        let mut command = tokio_command_no_window(resolve_pip_bin(venv_path));
+        command.args(["install", requirement]);
+        command
+    };
+
+    apply_pip_install_options(&mut command, use_uv, network_proxy, pip_index_url)?;
+    let output = command
+        .output()
+        .await
+        .map_err(|e| format!("Failed to install {}: {}", requirement, e))?;
+
+    if !output.status.success() {
+        return Err(format!(
+            "Failed to install {}: {}",
+            requirement,
+            command_output_excerpt(&output)
+        ));
+    }
+
+    Ok(())
+}
+
 /// Clone the INT8-Fast loader pack into ComfyUI's custom_nodes directory.
 ///
-/// Called lazily from the model settings install button rather than at setup:
-/// the pack is NVIDIA-only and useless on AMD/Apple hardware.
-/// Reports progress through `install:progress` events via `on_progress`.
+/// Called from both engine-start sequences in `process.rs`, behind an NVIDIA probe: the pack is
+/// CUDA-only, so a clone on an AMD/Apple host could never import. The model card only ever
+/// reports what the engine says about this node — the UI never offers to fetch the pack.
 pub async fn ensure_required_int8_fast_nodes(
     comfyui_path: &str,
     venv_path: &str,
@@ -1095,6 +1201,28 @@ pub async fn ensure_required_int8_fast_nodes(
                 MISSING_INT8_FAST_NODES_MARKER, package.name, e
             )
         })?;
+    }
+
+    // Undeclared pip deps of the cloned pack. A failure here is logged, not fatal:
+    // a machine that cannot reach PyPI still gets the loader, and only ConvRot
+    // checkpoints are affected (see `INT8_FAST_RUNTIME_PACKAGES`).
+    for (module, requirement) in INT8_FAST_RUNTIME_PACKAGES {
+        if let Err(e) = ensure_python_package(
+            venv_path,
+            module,
+            requirement,
+            network_proxy,
+            pip_index_url,
+        )
+        .await
+        {
+            log::warn!(
+                "{}: INT8-Fast runtime dependency '{}' is unavailable: {}",
+                MISSING_INT8_FAST_NODES_MARKER,
+                requirement,
+                e
+            );
+        }
     }
 
     log::info!("Ensured INT8-Fast custom node package");
@@ -2445,6 +2573,21 @@ mod tests {
             );
             assert!(package.git_url.starts_with("https://github.com/"));
         }
+    }
+
+    /// A pinned pack with no caller is a pin that installs nothing: INT8-Fast sat complete and
+    /// unreachable for exactly that reason, so every pre-quantised model in the app offered a
+    /// loader the engine had never heard of. Assert both engine-start sequences call it.
+    #[test]
+    fn int8_fast_loader_is_provisioned_by_both_engine_start_paths() {
+        const PROCESS_RS: &str = include_str!("process.rs");
+        assert_eq!(
+            PROCESS_RS
+                .matches("ensure_required_int8_fast_nodes(")
+                .count(),
+            2,
+            "the single-process and worker engine-start paths must both provision the loader"
+        );
     }
 
     /// The Docker image pre-installs some of the same packs. Its pins must match

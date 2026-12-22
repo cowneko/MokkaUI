@@ -1165,6 +1165,29 @@ pub async fn start_comfyui_process(state: &AppState) -> Result<StartResult, AppE
             )
             .await
             .map_err(AppError::ProcessSpawnFailed)?;
+            // The INT8-Fast DiT loader is a MokkaUi feature like every other node this app
+            // depends on, so it is provisioned with the engine rather than offered as a download
+            // in the UI (pageous, 2026-12-03: "just make it part of the package (will be installed
+            // with MokkaUI/Comfyui)"). Still guarded: its kernels are CUDA-only, so on AMD/Apple
+            // hosts the clone could never import and would be pure waste — the reason this pack
+            // was left lazy in the first place. Not fatal either: a machine without it loads its
+            // DiT through UNetLoader, and the loader tick in the model card states out loud when
+            // the node is missing from the running engine, so a stalled clone degrades the option
+            // instead of stopping the app.
+            if detect_max_vram_bytes().await.is_some() {
+                if let Err(e) = super::nodes::ensure_required_int8_fast_nodes(
+                    &config.comfyui_path,
+                    &config.venv_path,
+                    config.network_proxy.as_deref(),
+                    config.pip_index_url.as_deref(),
+                )
+                .await
+                {
+                    log::warn!("INT8-Fast loader not provisioned: {e}");
+                }
+            } else {
+                log::info!("Skipping INT8-Fast loader: no NVIDIA GPU on this host");
+            }
         }
     }
 
@@ -1742,6 +1765,29 @@ pub async fn start_worker_process(
             )
             .await
             .map_err(AppError::ProcessSpawnFailed)?;
+            // The INT8-Fast DiT loader is a MokkaUi feature like every other node this app
+            // depends on, so it is provisioned with the engine rather than offered as a download
+            // in the UI (pageous, 2026-12-03: "just make it part of the package (will be installed
+            // with MokkaUI/Comfyui)"). Still guarded: its kernels are CUDA-only, so on AMD/Apple
+            // hosts the clone could never import and would be pure waste — the reason this pack
+            // was left lazy in the first place. Not fatal either: a machine without it loads its
+            // DiT through UNetLoader, and the loader tick in the model card states out loud when
+            // the node is missing from the running engine, so a stalled clone degrades the option
+            // instead of stopping the app.
+            if detect_max_vram_bytes().await.is_some() {
+                if let Err(e) = super::nodes::ensure_required_int8_fast_nodes(
+                    &config.comfyui_path,
+                    &config.venv_path,
+                    config.network_proxy.as_deref(),
+                    config.pip_index_url.as_deref(),
+                )
+                .await
+                {
+                    log::warn!("INT8-Fast loader not provisioned: {e}");
+                }
+            } else {
+                log::info!("Skipping INT8-Fast loader: no NVIDIA GPU on this host");
+            }
         }
     }
 
